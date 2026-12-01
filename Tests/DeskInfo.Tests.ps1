@@ -254,11 +254,13 @@ Describe 'Deploy-DeskInfo.ps1 parameters' {
     }
 }
 
+BeforeDiscovery {
+    # -Skip is decided at discovery, before any BeforeAll runs.
+    $isAdmin = $IsWindows -and ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
+        [Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
 Describe 'Get-DeskInfoStatus.ps1' -Skip:(-not $IsWindows) {
-    BeforeAll {
-        $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
-            [Security.Principal.WindowsBuiltInRole]::Administrator)
-    }
 
     It 'reports a computer without DeskInfo' {
         $row = & $status
