@@ -176,6 +176,34 @@ Describe 'Select-DeskInfoField' {
     }
 }
 
+Describe 'Read-DeskInfoConfig' {
+    BeforeAll {
+        $ast = [Management.Automation.Language.Parser]::ParseFile($deskInfo, [ref]$null, [ref]$null)
+        $fn = $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Read-DeskInfoConfig' }, $true)
+        . ([scriptblock]::Create($fn.Extent.Text))
+        function New-Config([string]$Text) {
+            $path = Join-Path $TestDrive "$([guid]::NewGuid()).psd1"
+            Set-Content -Path $path -Value $Text
+            $path
+        }
+    }
+
+    It 'reads the example file' {
+        $config = Read-DeskInfoConfig -Path (Join-Path $root 'DeskInfo.example.psd1')
+        @($config.LockScreenFields) | Should -Be @('Role', 'OS', 'IP')
+        $config.PanelOpacity | Should -Be 150
+    }
+    It 'refuses a misspelled setting' {
+        { Read-DeskInfoConfig -Path (New-Config "@{ Feilds = 'OS' }") } | Should -Throw "*unknown setting 'Feilds'*"
+    }
+    It 'refuses a number out of range' {
+        { Read-DeskInfoConfig -Path (New-Config '@{ PanelOpacity = 300 }') } | Should -Throw '*PanelOpacity must be a number from 0 to 255*'
+    }
+    It 'refuses commands in the file' {
+        { Read-DeskInfoConfig -Path (New-Config '@{ Fields = (Get-Date) }') } | Should -Throw
+    }
+}
+
 Describe 'DeskInfo.ps1 parameters' {
     BeforeAll { $sets = (Get-Command $deskInfo).ParameterSets }
 
@@ -210,6 +238,14 @@ Describe 'Deploy-DeskInfo.ps1 parameters' {
     }
     It 'keeps the User line off the lock screen' {
         { & $deploy -LockScreen -LockScreenFields User -ComputerName nohost.invalid } | Should -Throw "*unknown field 'User'*"
+    }
+    It 'rejects -ConfigPath with -Uninstall' {
+        { & $deploy -ConfigPath x.psd1 -Uninstall } | Should -Throw '*Parameter set cannot be resolved*'
+    }
+    It 'checks the fields in a settings file before contacting any server' {
+        $path = Join-Path $TestDrive 'bad-fields.psd1'
+        Set-Content -Path $path -Value "@{ LockScreenFields = 'OS', 'User' }"
+        { & $deploy -LockScreen -ConfigPath $path -ComputerName nohost.invalid } | Should -Throw "*LockScreenFields: unknown field 'User'*"
     }
     It 'rejects a refresh interval over a day' {
         { & $deploy -RefreshMinutes 2000 } | Should -Throw '*2000*'

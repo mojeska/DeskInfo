@@ -14,6 +14,10 @@
     -Fields picks the wallpaper's lines and -LockScreenFields the lock screen's. The lock screen is
     visible to anyone at the machine, so by default it shows only Role, OS and IP.
 
+    -ConfigPath pushes a settings file (see DeskInfo.example.psd1) next to the script on each
+    server, so a team can keep fields and look in one shared file. Edit it and run -Update to
+    roll a change out. Options given here still win over the file.
+
     Remote computers are reached over PowerShell remoting (WinRM), which is on by default on
     Windows Server. Run this as an account that is a local admin on the targets.
 
@@ -32,6 +36,10 @@
 .EXAMPLE
     .\Deploy-DeskInfo.ps1 -ComputerName SRV01 -LockScreen -LockScreenFields 'OS', 'Role', 'IP', 'Uptime'
     Picks the lines shown on the lock screen. The wallpaper still shows all of them.
+
+.EXAMPLE
+    .\Deploy-DeskInfo.ps1 -ComputerName (Get-Content .\servers.txt) -LockScreen -ConfigPath \\FS01\IT\DeskInfo.psd1
+    Installs on every server in the list with the team's shared settings file.
 
 .EXAMPLE
     .\Deploy-DeskInfo.ps1 -ComputerName SRV01 -Update
@@ -64,6 +72,12 @@ param(
     [Parameter(ParameterSetName = 'Install')]
     [string[]]$LockScreenFields,
 
+    # Settings file (fields and look) to put next to the script on each server. With -Update it
+    # replaces the one there; installing again without it removes it.
+    [Parameter(ParameterSetName = 'Install')]
+    [Parameter(ParameterSetName = 'Update')]
+    [string]$ConfigPath,
+
     [Parameter(ParameterSetName = 'Update', Mandatory)]
     [switch]$Update,
 
@@ -91,18 +105,31 @@ function ConvertTo-FieldList {
 }
 
 if ($LockScreenFields -and -not $LockScreen) { throw '-LockScreenFields needs -LockScreen.' }
+
+$configText = ''
+if ($ConfigPath) {
+    # Check it here with DeskInfo.ps1's own reader, so a bad file never reaches a server.
+    $ast = [Management.Automation.Language.Parser]::ParseInput($scriptText, [ref]$null, [ref]$null)
+    $reader = $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Read-DeskInfoConfig' }, $true)
+    . ([scriptblock]::Create($reader.Extent.Text))
+    $config = Read-DeskInfoConfig -Path $ConfigPath
+    if ($config.Fields) { $null = ConvertTo-FieldList -Names $config.Fields -Option "$ConfigPath Fields" }
+    if ($config.LockScreenFields) { $null = ConvertTo-FieldList -Names $config.LockScreenFields -Option "$ConfigPath LockScreenFields" -Exclude 'User' }
+    $configText = Get-Content -Path $ConfigPath -Raw
+}
 $fieldList = if ($Fields) { ConvertTo-FieldList -Names $Fields -Option '-Fields' } else { '' }
 # As SYSTEM the User line would show the computer account, so it isn't offered there.
 $lockFieldList = if ($LockScreenFields) { ConvertTo-FieldList -Names $LockScreenFields -Option '-LockScreenFields' -Exclude 'User' } else { '' }
 
 $remoteBlock = {
     param([string]$Action, [string]$ScriptText, [int]$RefreshMinutes, [bool]$LockScreen,
-        [string]$FieldList, [string]$LockFieldList)
+        [string]$FieldList, [string]$LockFieldList, [string]$ConfigText)
     $ErrorActionPreference = 'Stop'
     $taskName = 'DeskInfo'
     $lockTask = 'DeskInfo Lock Screen'
     $dir      = Join-Path $env:ProgramData 'DeskInfo'
     $target   = Join-Path $dir 'DeskInfo.ps1'
+    $config   = Join-Path $dir 'DeskInfo.psd1'
     $ps       = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
     $baseArgs = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$target`""
 
@@ -138,6 +165,11 @@ $remoteBlock = {
             # Admins and SYSTEM can change the folder; Users can only read and run it.
             & icacls.exe $dir /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' | Out-Null
             Set-Content -Path $target -Value $ScriptText -Encoding UTF8
+            if ($ConfigText) {
+                Set-Content -Path $config -Value $ConfigText -Encoding UTF8
+            } else {
+                Remove-Item -Path $config -Force -ErrorAction SilentlyContinue
+            }
 
             # Runs as whoever is signed in (members of local Users), in their own session.
             $users = ([Security.Principal.SecurityIdentifier]'S-1-5-32-545').Translate([Security.Principal.NTAccount]).Value
@@ -178,6 +210,7 @@ $remoteBlock = {
                 throw 'DeskInfo is not installed here. Run Deploy-DeskInfo.ps1 without -Update first.'
             }
             Set-Content -Path $target -Value $ScriptText -Encoding UTF8
+            if ($ConfigText) { Set-Content -Path $config -Value $ConfigText -Encoding UTF8 }
             Start-ScheduledTask -TaskName $taskName
             if (Get-ScheduledTask -TaskName $lockTask -ErrorAction SilentlyContinue) {
                 Start-ScheduledTask -TaskName $lockTask
@@ -199,7 +232,7 @@ $remoteBlock = {
 $localNames = @('.', 'localhost', $env:COMPUTERNAME, "$env:COMPUTERNAME.$env:USERDNSDOMAIN")
 $local  = @($ComputerName | Where-Object { $_ -in $localNames })
 $remote = @($ComputerName | Where-Object { $_ -notin $localNames })
-$argList = @($PSCmdlet.ParameterSetName, $scriptText, $RefreshMinutes, [bool]$LockScreen, $fieldList, $lockFieldList)
+$argList = @($PSCmdlet.ParameterSetName, $scriptText, $RefreshMinutes, [bool]$LockScreen, $fieldList, $lockFieldList, $configText)
 
 if ($local) {
     $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(

@@ -17,6 +17,10 @@
     and -Restore -LockScreen puts it back. Anyone at the machine can see the lock screen, so it
     shows only Role, OS and IP unless -Fields says otherwise.
 
+    Settings can also come from DeskInfo.psd1 next to the script (Deploy-DeskInfo.ps1 -ConfigPath
+    puts one there): Fields, LockScreenFields, FontName, FontSize, BackgroundColor, Margin and
+    PanelOpacity. Options given on the command line win over the file.
+
     Works in Windows PowerShell 5.1 (built into Windows) and PowerShell 7 on Windows.
 
 .EXAMPLE
@@ -73,6 +77,10 @@ param(
     # scheduled tasks, where powershell.exe -File passes a list as one string.
     [Parameter(ParameterSetName = 'Build')]
     [string[]]$Fields,
+
+    # Settings file. Default: DeskInfo.psd1 next to this script, if there is one.
+    [Parameter(ParameterSetName = 'Build')]
+    [string]$ConfigPath,
 
     # Build the image but don't set it as the wallpaper.
     [Parameter(ParameterSetName = 'Build')]
@@ -159,6 +167,27 @@ function Get-OriginalWallpaper {
     $saved = (Get-ItemProperty -Path $stateKey -Name OriginalCopy -ErrorAction SilentlyContinue).OriginalCopy
     if ($saved -and (Test-Path -LiteralPath $saved)) { return $saved }
     return $null
+}
+
+function Read-DeskInfoConfig {
+    # A PowerShell data file: data only, never run as code. Unknown names are refused, so a
+    # misspelled setting can't be silently ignored.
+    param([string]$Path)
+    $config = Import-PowerShellDataFile -Path $Path
+    $allowed = 'Fields', 'LockScreenFields', 'FontName', 'FontSize', 'BackgroundColor', 'Margin', 'PanelOpacity'
+    foreach ($key in $config.Keys) {
+        if ($key -notin $allowed) { throw "$Path`: unknown setting '$key'. Settings: $($allowed -join ', ')" }
+    }
+    # Same limits as the parameters, checked here so Deploy-DeskInfo.ps1 catches them up front.
+    $limits = @{ FontSize = 1, 200; Margin = 0, 2000; PanelOpacity = 0, 255 }
+    foreach ($key in $limits.Keys) {
+        if (-not $config.Contains($key)) { continue }
+        $n = $config[$key] -as [double]
+        if ($null -eq $n -or $n -lt $limits[$key][0] -or $n -gt $limits[$key][1]) {
+            throw "$Path`: $key must be a number from $($limits[$key][0]) to $($limits[$key][1])."
+        }
+    }
+    $config
 }
 
 function Select-DeskInfoField {
@@ -478,6 +507,20 @@ function New-DeskInfoImage {
 if ($MyInvocation.InvocationName -eq '.') { return }
 
 try {
+    # Settings file, for whatever the command line didn't set.
+    $configFile = if ($ConfigPath) { $ConfigPath } else { Join-Path $PSScriptRoot 'DeskInfo.psd1' }
+    if (-not $Restore -and ($ConfigPath -or (Test-Path -LiteralPath $configFile))) {
+        $config = Read-DeskInfoConfig -Path $configFile
+        $fieldsKey = if ($LockScreen) { 'LockScreenFields' } else { 'Fields' }
+        if (-not $PSBoundParameters.ContainsKey('Fields') -and $config[$fieldsKey]) { $Fields = $config[$fieldsKey] }
+        # Assigning to the parameters keeps their checks (PanelOpacity 0-255).
+        if (-not $PSBoundParameters.ContainsKey('FontName') -and $config.FontName) { $FontName = $config.FontName }
+        if (-not $PSBoundParameters.ContainsKey('FontSize') -and $config.FontSize) { $FontSize = $config.FontSize }
+        if (-not $PSBoundParameters.ContainsKey('BackgroundColor') -and $config.BackgroundColor) { $BackgroundColor = $config.BackgroundColor }
+        if (-not $PSBoundParameters.ContainsKey('Margin') -and $null -ne $config.Margin) { $Margin = $config.Margin }
+        if (-not $PSBoundParameters.ContainsKey('PanelOpacity') -and $null -ne $config.PanelOpacity) { $PanelOpacity = $config.PanelOpacity }
+    }
+
     if ($LockScreen) {
         if ($Restore) { Restore-LockScreen; return }
         if (-not $OutputPath) { $OutputPath = Get-LockScreenPath }
