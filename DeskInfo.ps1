@@ -10,6 +10,13 @@
     The original wallpaper is copied to %LOCALAPPDATA%\DeskInfo the first time, so repeat runs
     don't stack panels on top of each other. -Restore puts the original back.
 
+    With -LockScreen it draws the same panel for the lock and sign-in screen instead. That mode
+    runs as SYSTEM (Deploy-DeskInfo.ps1 -LockScreen sets up the task), draws on a solid color at
+    the display's resolution, saves to C:\ProgramData\DeskInfo and sets the image through the
+    PersonalizationCSP registry values. Any lock screen image set that way before is remembered,
+    and -Restore -LockScreen puts it back. Anyone at the machine can see the lock screen, so it
+    shows only Role, OS and IP unless -Fields says otherwise.
+
     Works in Windows PowerShell 5.1 (built into Windows) and PowerShell 7 on Windows.
 
 .EXAMPLE
@@ -23,6 +30,18 @@
 .EXAMPLE
     .\DeskInfo.ps1 -Restore
     Puts the user's original wallpaper back.
+
+.EXAMPLE
+    .\DeskInfo.ps1 -LockScreen
+    Builds and applies the lock screen image (run elevated, or as SYSTEM).
+
+.EXAMPLE
+    .\DeskInfo.ps1 -Fields 'OS', 'IP', 'Last patch', 'Uptime'
+    Shows only those lines, in that order.
+
+.EXAMPLE
+    .\DeskInfo.ps1 -LockScreen -Restore
+    Puts back the lock screen image that was set before DeskInfo's.
 #>
 [CmdletBinding(DefaultParameterSetName = 'Build')]
 param(
@@ -49,21 +68,43 @@ param(
     [ValidateRange(0, 255)]
     [int]$PanelOpacity = 150,
 
+    # Which lines to show, in this order (field labels, e.g. 'OS', 'Last patch'). Default: all of
+    # them on the wallpaper, $lockScreenFields on the lock screen. "OS,IP" works too, for
+    # scheduled tasks, where powershell.exe -File passes a list as one string.
+    [Parameter(ParameterSetName = 'Build')]
+    [string[]]$Fields,
+
     # Build the image but don't set it as the wallpaper.
     [Parameter(ParameterSetName = 'Build')]
     [switch]$NoApply,
 
     [Parameter(ParameterSetName = 'Restore', Mandatory)]
-    [switch]$Restore
+    [switch]$Restore,
+
+    # Lock and sign-in screen instead of the user's wallpaper. Needs admin rights or SYSTEM.
+    [Parameter(ParameterSetName = 'Build')]
+    [Parameter(ParameterSetName = 'Restore')]
+    [switch]$LockScreen
 )
 
 $ErrorActionPreference = 'Stop'
 
-$stateDir   = Join-Path $env:LOCALAPPDATA 'DeskInfo'
-$stateKey   = 'HKCU:\Software\DeskInfo'
+# The lock screen is visible to anyone at the machine, so it shows less by default.
+$lockScreenFields = @('Role', 'OS', 'IP')
+
 $desktopKey = 'HKCU:\Control Panel\Desktop'
-$logPath    = Join-Path $stateDir 'last-run.log'
-if (-not $OutputPath) { $OutputPath = Join-Path $stateDir 'wallpaper.png' }
+$cspKey     = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\PersonalizationCSP'
+if ($LockScreen) {
+    # Machine-wide, next to the deployed script. SYSTEM writes here; Users can read.
+    $stateDir = Join-Path $env:ProgramData 'DeskInfo'
+    $stateKey = 'HKLM:\SOFTWARE\DeskInfo\LockScreen'
+    $logPath  = Join-Path $stateDir 'lockscreen.log'
+} else {
+    $stateDir = Join-Path $env:LOCALAPPDATA 'DeskInfo'
+    $stateKey = 'HKCU:\Software\DeskInfo'
+    $logPath  = Join-Path $stateDir 'last-run.log'
+    if (-not $OutputPath) { $OutputPath = Join-Path $stateDir 'wallpaper.png' }
+}
 
 New-Item -ItemType Directory -Path $stateDir -Force | Out-Null
 
@@ -120,7 +161,85 @@ function Get-OriginalWallpaper {
     return $null
 }
 
+function Select-DeskInfoField {
+    # The fields named in $Fields, in that order. Names ignore case; "a,b" counts as two.
+    param([System.Collections.Specialized.OrderedDictionary]$Data, [string[]]$Fields)
+    $names = @($Fields | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    if (-not $names) { throw 'No fields given. Fields: ' + (@($Data.Keys) -join ', ') }
+    $picked = [ordered]@{}
+    foreach ($name in $names) {
+        $key = @($Data.Keys) | Where-Object { $_ -eq $name } | Select-Object -First 1
+        if (-not $key) { throw "Unknown field '$name'. Fields: " + (@($Data.Keys) -join ', ') }
+        $picked[$key] = $Data[$key]
+    }
+    $picked
+}
+
+function Get-LockScreenPath {
+    # Windows caches the lock screen image by path, so alternate between two file names.
+    $current = (Get-ItemProperty -Path $cspKey -Name LockScreenImagePath -ErrorAction SilentlyContinue).LockScreenImagePath
+    $name = if ($current -like '*lockscreen-a.png') { 'lockscreen-b.png' } else { 'lockscreen-a.png' }
+    Join-Path $stateDir $name
+}
+
+function Get-DisplaySize {
+    # SYSTEM has no desktop to measure, so ask the video driver. Falls back to 1080p.
+    $video = Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue |
+        Where-Object { $_.CurrentHorizontalResolution -gt 0 } | Select-Object -First 1
+    if ($video) { return @([int]$video.CurrentHorizontalResolution, [int]$video.CurrentVerticalResolution) }
+    @(1920, 1080)
+}
+
+function Set-LockScreenImage {
+    param([string]$Path)
+    if (-not (Test-Path $cspKey)) { New-Item -Path $cspKey -Force | Out-Null }
+    $before = Get-ItemProperty -Path $cspKey -ErrorAction SilentlyContinue
+    $ours = Join-Path $stateDir 'lockscreen-?.png'
+    if (-not (Test-Path $stateKey) -or $before.LockScreenImagePath -notlike $ours) {
+        # Remember the image set this way before us (by Intune, say) for -Restore. If the current
+        # one isn't ours, someone set a new one since, so that becomes the one to restore.
+        if (Test-Path $stateKey) { Remove-Item -Path $stateKey -Recurse -Force }
+        New-Item -Path $stateKey -Force | Out-Null
+        foreach ($name in 'LockScreenImagePath', 'LockScreenImageUrl', 'LockScreenImageStatus') {
+            if ($null -ne $before.$name) { Set-ItemProperty -Path $stateKey -Name "Original$name" -Value ([string]$before.$name) }
+        }
+    }
+    Set-ItemProperty -Path $cspKey -Name LockScreenImagePath -Value $Path
+    Set-ItemProperty -Path $cspKey -Name LockScreenImageUrl -Value $Path
+    Set-ItemProperty -Path $cspKey -Name LockScreenImageStatus -Value 1 -Type DWord
+    # The other file is the previous image; Windows has let go of it by now.
+    Get-ChildItem -Path $stateDir -Filter 'lockscreen-?.png' -ErrorAction SilentlyContinue |
+        Where-Object { $_.FullName -ne $Path } | Remove-Item -Force -ErrorAction SilentlyContinue
+}
+
+function Restore-LockScreen {
+    # The key has no values when nothing was set before us, so test the key itself.
+    if (-not (Test-Path $stateKey)) { Write-Verbose 'Nothing to restore.'; return }
+    $state = Get-ItemProperty -Path $stateKey
+    foreach ($name in 'LockScreenImagePath', 'LockScreenImageUrl', 'LockScreenImageStatus') {
+        $old = $state."Original$name"
+        if ($null -eq $old) {
+            Remove-ItemProperty -Path $cspKey -Name $name -ErrorAction SilentlyContinue
+        } elseif ($name -eq 'LockScreenImageStatus') {
+            Set-ItemProperty -Path $cspKey -Name $name -Value ([int]$old) -Type DWord
+        } else {
+            Set-ItemProperty -Path $cspKey -Name $name -Value $old
+        }
+    }
+    Remove-Item -Path $stateKey -Recurse -Force
+    $parent = Split-Path -Parent $stateKey
+    if (-not (Get-ChildItem -Path $parent -ErrorAction SilentlyContinue) -and
+        -not (Get-Item -Path $parent -ErrorAction SilentlyContinue).Property) {
+        Remove-Item -Path $parent -Force -ErrorAction SilentlyContinue
+    }
+    # Only our files: the folder also holds the deployed DeskInfo.ps1.
+    Get-ChildItem -Path $stateDir -Filter 'lockscreen*' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+}
+
 function Get-DeskInfoData {
+    # -NoUser: for the lock screen, which runs as SYSTEM and isn't anyone's session.
+    param([switch]$NoUser)
+
     $os  = Get-CimInstance Win32_OperatingSystem
     $cs  = Get-CimInstance Win32_ComputerSystem
     $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
@@ -189,7 +308,7 @@ function Get-DeskInfoData {
     $cores = ($cs.NumberOfLogicalProcessors)
 
     # Label = value (string or array of strings). Edit or reorder freely.
-    [ordered]@{
+    $data = [ordered]@{
         'User'      = "$env:USERDOMAIN\$env:USERNAME"
         'Domain'    = $domain
         'Role'      = @($roles)
@@ -207,6 +326,8 @@ function Get-DeskInfoData {
         'Boot time' = $os.LastBootUpTime.ToString('yyyy-MM-dd HH:mm')
         'Uptime'    = $uptime
     }
+    if ($NoUser) { $data.Remove('User') }
+    $data
 }
 
 function New-RoundedRectPath {
@@ -222,11 +343,16 @@ function New-RoundedRectPath {
 }
 
 function New-DeskInfoImage {
-    param([string]$Source)
+    # -LockScreen: no user desktop to measure; size from the video driver, no taskbar.
+    param([string]$Source, [switch]$LockScreen, [string[]]$Fields)
 
     [void][DeskInfoNative]::SetProcessDPIAware()   # real pixels, not DPI-scaled ones
     $screen = [System.Windows.Forms.Screen]::PrimaryScreen
-    if ($screen) {
+    if ($LockScreen) {
+        $display = Get-DisplaySize
+        $bounds = New-Object System.Drawing.Rectangle 0, 0, $display[0], $display[1]
+        $work   = $bounds
+    } elseif ($screen) {
         $bounds = $screen.Bounds
         $work   = $screen.WorkingArea              # excludes the taskbar, wherever it is
     } else {
@@ -237,9 +363,14 @@ function New-DeskInfoImage {
     $W = $bounds.Width
     $H = $bounds.Height
 
-    # Scale text and spacing with the display's DPI (e.g. 150% scaling = 144 DPI).
-    $screenG = [System.Drawing.Graphics]::FromHwnd([IntPtr]::Zero)
-    try { $dpiScale = $screenG.DpiX / 96 } finally { $screenG.Dispose() }
+    # Scale text and spacing with the display's DPI (e.g. 150% scaling = 144 DPI). The lock
+    # screen has no user DPI setting, so scale with the height instead (1080p = 1, 4K = 2).
+    if ($LockScreen) {
+        $dpiScale = [Math]::Max(1, $H / 1080)
+    } else {
+        $screenG = [System.Drawing.Graphics]::FromHwnd([IntPtr]::Zero)
+        try { $dpiScale = $screenG.DpiX / 96 } finally { $screenG.Dispose() }
+    }
     $size   = [single]($FontSize * $dpiScale)
     $margin = [int]($Margin * $dpiScale)
 
@@ -268,7 +399,8 @@ function New-DeskInfoImage {
         }
 
         # Text
-        $data = Get-DeskInfoData
+        $data = Get-DeskInfoData -NoUser:$LockScreen
+        if ($Fields) { $data = Select-DeskInfoField -Data $data -Fields $Fields }
         $titleFont = New-Object System.Drawing.Font($FontName, [single]($size * 1.9), [System.Drawing.FontStyle]::Bold)
         $labelFont = New-Object System.Drawing.Font($FontName, $size, [System.Drawing.FontStyle]::Bold)
         $valueFont = New-Object System.Drawing.Font($FontName, $size, [System.Drawing.FontStyle]::Regular)
@@ -346,6 +478,16 @@ function New-DeskInfoImage {
 if ($MyInvocation.InvocationName -eq '.') { return }
 
 try {
+    if ($LockScreen) {
+        if ($Restore) { Restore-LockScreen; return }
+        if (-not $OutputPath) { $OutputPath = Get-LockScreenPath }
+        $show = if ($Fields) { $Fields } else { $lockScreenFields }
+        New-DeskInfoImage -LockScreen -Fields $show
+        if (-not $NoApply) { Set-LockScreenImage -Path $OutputPath }
+        "$(Get-Date -Format s) OK $OutputPath" | Set-Content -Path $logPath
+        return
+    }
+
     if ($Restore) {
         $state = Get-ItemProperty -Path $stateKey -ErrorAction SilentlyContinue
         if (-not $state) { Write-Verbose 'Nothing to restore.'; return }
@@ -364,7 +506,7 @@ try {
     }
 
     $source = Get-OriginalWallpaper
-    New-DeskInfoImage -Source $source
+    New-DeskInfoImage -Source $source -Fields $Fields
     if (-not $NoApply) { Set-Wallpaper -Path $OutputPath }
     "$(Get-Date -Format s) OK $OutputPath" | Set-Content -Path $logPath
 } catch {

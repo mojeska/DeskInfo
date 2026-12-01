@@ -62,6 +62,16 @@ Describe 'Get-DeskInfoData' -Skip:(-not $IsWindows) {
     It 'lists at least one fixed disk' {
         @($data['Disks'])[0] | Should -Match '^[A-Z]:  [\d,]+ GB free of [\d,]+ GB$'
     }
+    It 'leaves out the user for the lock screen' {
+        $lock = Get-DeskInfoData -NoUser
+        @($lock.Keys) | Should -Not -Contain 'User'
+        @($lock.Keys)[0] | Should -Be 'Domain'
+    }
+    It 'reads a display size for the lock screen' {
+        $size = Get-DisplaySize
+        $size[0] | Should -BeGreaterThan 0
+        $size[1] | Should -BeGreaterThan 0
+    }
 }
 
 Describe 'Rendering in Windows PowerShell 5.1' -Skip:(-not $IsWindows) {
@@ -82,6 +92,101 @@ Describe 'Rendering in Windows PowerShell 5.1' -Skip:(-not $IsWindows) {
 
         (Get-ItemProperty 'HKCU:\Control Panel\Desktop').Wallpaper | Should -Be $before
     }
+
+    It 'writes a lock screen PNG at the display size without setting it' {
+        $out = Join-Path $TestDrive 'lock.png'
+        $csp = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\PersonalizationCSP'
+        $before = (Get-ItemProperty $csp -ErrorAction SilentlyContinue).LockScreenImagePath
+
+        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $deskInfo -LockScreen -NoApply -OutputPath $out
+        $LASTEXITCODE | Should -Be 0
+
+        . $deskInfo
+        $size = Get-DisplaySize
+        Add-Type -AssemblyName System.Drawing
+        $img = [System.Drawing.Image]::FromFile($out)
+        try {
+            $img.Width | Should -Be $size[0]
+            $img.Height | Should -Be $size[1]
+        } finally { $img.Dispose() }
+
+        (Get-ItemProperty $csp -ErrorAction SilentlyContinue).LockScreenImagePath | Should -Be $before
+    }
+}
+
+Describe 'Lock screen settings' -Skip:(-not $IsWindows) {
+    BeforeAll {
+        . $deskInfo
+        # Stand-ins for the real keys and folder, so the tests never touch the lock screen.
+        $cspKey   = 'HKCU:\Software\DeskInfoTest\PersonalizationCSP'
+        $stateKey = 'HKCU:\Software\DeskInfoTest\State\LockScreen'
+        $stateDir = $TestDrive
+        function Get-Csp { Get-ItemProperty -Path $cspKey -ErrorAction SilentlyContinue }
+    }
+    AfterEach { Remove-Item -Path 'HKCU:\Software\DeskInfoTest' -Recurse -Force -ErrorAction SilentlyContinue }
+
+    It 'alternates image files and removes the old one' {
+        $first = Get-LockScreenPath
+        New-Item -Path $first -ItemType File | Out-Null
+        Set-LockScreenImage -Path $first
+        $second = Get-LockScreenPath
+        $second | Should -Not -Be $first
+        New-Item -Path $second -ItemType File | Out-Null
+        Set-LockScreenImage -Path $second
+        (Get-Csp).LockScreenImagePath | Should -Be $second
+        (Get-Csp).LockScreenImageStatus | Should -Be 1
+        Test-Path $first | Should -BeFalse
+    }
+    It 'restores to nothing when nothing was set before' {
+        Set-LockScreenImage -Path (Get-LockScreenPath)
+        Restore-LockScreen
+        (Get-Csp).LockScreenImagePath | Should -BeNullOrEmpty
+        Test-Path $stateKey | Should -BeFalse
+    }
+    It 'restores the image set before, including one set while DeskInfo was active' {
+        New-Item -Path $cspKey -Force | Out-Null
+        Set-ItemProperty -Path $cspKey -Name LockScreenImagePath -Value 'C:\first.jpg'
+        Set-LockScreenImage -Path (Get-LockScreenPath)
+        Set-ItemProperty -Path $cspKey -Name LockScreenImagePath -Value 'C:\second.jpg'
+        Set-ItemProperty -Path $cspKey -Name LockScreenImageStatus -Value 1 -Type DWord
+        Set-LockScreenImage -Path (Get-LockScreenPath)
+        Restore-LockScreen
+        (Get-Csp).LockScreenImagePath | Should -Be 'C:\second.jpg'
+        (Get-Csp).LockScreenImageStatus | Should -BeOfType [int]
+    }
+}
+
+Describe 'Select-DeskInfoField' {
+    BeforeAll {
+        # Just this function: dot-sourcing the whole script needs Windows.
+        $ast = [Management.Automation.Language.Parser]::ParseFile($deskInfo, [ref]$null, [ref]$null)
+        $fn = $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Select-DeskInfoField' }, $true)
+        . ([scriptblock]::Create($fn.Extent.Text))
+        $data = [ordered]@{ User = 'u'; Role = 'r'; OS = 'o'; 'Last patch' = 'p'; IP = 'i' }
+    }
+
+    It 'keeps the order given, whatever the case' {
+        @((Select-DeskInfoField -Data $data -Fields 'ip', 'last PATCH').Keys) | Should -Be @('IP', 'Last patch')
+    }
+    It 'takes one comma-separated string, as a scheduled task passes it' {
+        @((Select-DeskInfoField -Data $data -Fields 'OS, Role').Keys) | Should -Be @('OS', 'Role')
+    }
+    It 'names the valid fields when one is unknown' {
+        { Select-DeskInfoField -Data $data -Fields 'OS', 'Nope' } | Should -Throw "*'Nope'*User, Role, OS, Last patch, IP*"
+    }
+}
+
+Describe 'DeskInfo.ps1 parameters' {
+    BeforeAll { $sets = (Get-Command $deskInfo).ParameterSets }
+
+    It 'takes -LockScreen when building and when restoring' {
+        foreach ($name in 'Build', 'Restore') {
+            ($sets | Where-Object Name -eq $name).Parameters.Name | Should -Contain 'LockScreen'
+        }
+    }
+    It 'keeps -NoApply out of -Restore' {
+        ($sets | Where-Object Name -eq 'Restore').Parameters.Name | Should -Not -Contain 'NoApply'
+    }
 }
 
 Describe 'Deploy-DeskInfo.ps1 parameters' {
@@ -90,6 +195,21 @@ Describe 'Deploy-DeskInfo.ps1 parameters' {
     }
     It 'rejects -RefreshMinutes with -Update' {
         { & $deploy -RefreshMinutes 60 -Update } | Should -Throw '*Parameter set cannot be resolved*'
+    }
+    It 'rejects -LockScreen with -Update' {
+        { & $deploy -LockScreen -Update } | Should -Throw '*Parameter set cannot be resolved*'
+    }
+    It 'rejects -LockScreen with -Uninstall' {
+        { & $deploy -LockScreen -Uninstall } | Should -Throw '*Parameter set cannot be resolved*'
+    }
+    It 'rejects -LockScreenFields without -LockScreen' {
+        { & $deploy -LockScreenFields OS } | Should -Throw '*needs -LockScreen*'
+    }
+    It 'rejects an unknown field before contacting any server' {
+        { & $deploy -Fields 'OS', 'Nope' -ComputerName nohost.invalid } | Should -Throw "*unknown field 'Nope'*"
+    }
+    It 'keeps the User line off the lock screen' {
+        { & $deploy -LockScreen -LockScreenFields User -ComputerName nohost.invalid } | Should -Throw "*unknown field 'User'*"
     }
     It 'rejects a refresh interval over a day' {
         { & $deploy -RefreshMinutes 2000 } | Should -Throw '*2000*'
