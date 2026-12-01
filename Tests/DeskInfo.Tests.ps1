@@ -5,11 +5,13 @@ BeforeAll {
     $root     = Join-Path $PSScriptRoot '..'
     $deskInfo = Join-Path $root 'DeskInfo.ps1'
     $deploy   = Join-Path $root 'Deploy-DeskInfo.ps1'
+    $status   = Join-Path $root 'Get-DeskInfoStatus.ps1'
 }
 
 Describe 'Script help' -ForEach @(
     @{ Name = 'DeskInfo.ps1' }
     @{ Name = 'Deploy-DeskInfo.ps1' }
+    @{ Name = 'Get-DeskInfoStatus.ps1' }
 ) {
     BeforeAll { $help = Get-Help (Join-Path $PSScriptRoot "..\$Name") -Full }
 
@@ -21,7 +23,7 @@ Describe 'Script help' -ForEach @(
 Describe 'PSScriptAnalyzer' {
     It 'reports no warnings or errors' {
         $settings = Join-Path $root 'PSScriptAnalyzerSettings.psd1'
-        $issues = foreach ($script in $deskInfo, $deploy) {
+        $issues = foreach ($script in $deskInfo, $deploy, $status) {
             Invoke-ScriptAnalyzer -Path $script -Severity Warning, Error -Settings $settings
         }
         $issues | ForEach-Object { Write-Host "$($_.ScriptName):$($_.Line) $($_.RuleName) $($_.Message)" }
@@ -249,5 +251,45 @@ Describe 'Deploy-DeskInfo.ps1 parameters' {
     }
     It 'rejects a refresh interval over a day' {
         { & $deploy -RefreshMinutes 2000 } | Should -Throw '*2000*'
+    }
+}
+
+Describe 'Get-DeskInfoStatus.ps1' -Skip:(-not $IsWindows) {
+    BeforeAll {
+        $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
+            [Security.Principal.WindowsBuiltInRole]::Administrator)
+    }
+
+    It 'reports a computer without DeskInfo' {
+        $row = & $status
+        $row.ComputerName | Should -Be $env:COMPUTERNAME
+        $row.Installed | Should -BeFalse
+        $row.ScriptCurrent | Should -BeNullOrEmpty
+        $row.Error | Should -BeNullOrEmpty
+    }
+
+    It 'sees a deployed copy as current, with its fields and refresh' -Skip:(-not $isAdmin) {
+        try {
+            & $deploy -RefreshMinutes 30 -Fields 'OS', 'IP' -LockScreen | Out-Null
+            $row = & $status
+            $row.Installed | Should -BeTrue
+            $row.ScriptCurrent | Should -BeTrue
+            $row.Refresh | Should -Be 30
+            $row.Fields | Should -Be 'OS,IP'
+            $row.LockScreen | Should -BeTrue
+            $row.LockFields | Should -Be 'default'
+        } finally {
+            & $deploy -Uninstall | Out-Null
+        }
+    }
+
+    It 'sees an edited copy as out of date' -Skip:(-not $isAdmin) {
+        try {
+            & $deploy | Out-Null
+            Add-Content -Path (Join-Path $env:ProgramData 'DeskInfo\DeskInfo.ps1') -Value '# older'
+            (& $status).ScriptCurrent | Should -BeFalse
+        } finally {
+            & $deploy -Uninstall | Out-Null
+        }
     }
 }

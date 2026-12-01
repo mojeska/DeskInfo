@@ -97,6 +97,19 @@ Each server keeps its own copy next to `DeskInfo.ps1`, so the share only has to 
 
 `-Update` without `-ConfigPath` keeps the copy on the server. Installing again without it removes the copy.
 
+## Check on it
+
+The tasks run hidden, so a failure doesn't announce itself. `Get-DeskInfoStatus.ps1` asks each server how things are going, without changing anything:
+
+```powershell
+.\Get-DeskInfoStatus.ps1 -ComputerName (Get-Content .\servers.txt) |
+    Format-Table ComputerName, ScriptCurrent, LastResult, UsersOK, UserErrors, LockResult, LockLog
+```
+
+You get one line per server. **ScriptCurrent** compares the server's `DeskInfo.ps1` with the copy next to this script, so anything still on an older version shows False (empty means DeskInfo isn't there at all). It also shows both tasks' last run and result, the fields and refresh interval they were installed with, how many users' last run went fine (UsersOK), any user errors, and the lock screen image Windows is pointed at. A server WinRM can't reach gets an **Error** instead.
+
+For the whole picture, `Export-Csv .\deskinfo-status.csv -NoTypeInformation` works too. The user counts come from each profile's `last-run.log`, so someone who hasn't signed in since an update still counts with their last result (and reading other users' logs needs local admin on the server).
+
 ## Run once by hand (no install)
 
 Apply to the current session:
