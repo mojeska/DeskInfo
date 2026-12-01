@@ -164,8 +164,9 @@ The lock screen's default lines are in `$lockScreenFields` near the top of `Desk
 - A PowerShell window may flash briefly at sign-in.
 - After `-Uninstall`, users who weren't signed in keep the last generated wallpaper until they change it.
 - Group Policy wallpaper settings override this.
-- The lock screen relies on the PersonalizationCSP settings, which Microsoft documents for the Enterprise and Education editions. I've tested it on Windows 11 Enterprise 25H2, but not on Windows Server yet, so I'm not sure Server honors them.
-- The lock screen picks up a new image the next time the screen locks, and it only refreshes at startup unless `-RefreshMinutes` is set (so uptime on it goes stale).
+- The lock screen relies on the PersonalizationCSP settings, which Microsoft documents for the Enterprise and Education editions. I've tested it on Windows 11 Enterprise 25H2 and on the Windows Servers in my lab, and it works on both.
+- Windows picks up a new lock screen image the next time the screen locks. A server that's already sitting at the sign-in screen when DeskInfo is installed keeps showing the old image until someone signs in and back out (a restart should do it too). I believe that's Windows holding on to the image it already loaded, not something DeskInfo can nudge.
+- The lock screen only refreshes at startup unless `-RefreshMinutes` is set (so uptime on it goes stale).
 
 ## Tests
 
