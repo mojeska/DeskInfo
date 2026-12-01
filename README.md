@@ -4,6 +4,16 @@
 
 A BGInfo-style wallpaper. It draws computer name, server role (DC, Veeam, DNS, DHCP, CA, IIS, Hyper-V, SQL), OS and build, install date, last patch, pending reboot, IPs, gateway, DNS, CPU, memory, disks, boot time, and uptime in the top-right corner. It can put the same panel on the lock screen, and it deploys to remote servers over WinRM. Plain PowerShell: no install, no compiled binary.
 
+On the desktop (top-right corner, over the existing wallpaper):
+
+![DeskInfo panel on the desktop wallpaper](docs/desktop.png)
+
+On the lock screen (the default short list, since anyone walking past can read it):
+
+![DeskInfo panel on the Windows lock screen](docs/lockscreen.png)
+
+Both taken on a Windows 11 VM in Parallels, which explains the "Apple Silicon" CPU.
+
 ## Disclaimer
 
 > [!WARNING]
